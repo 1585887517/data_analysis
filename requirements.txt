@@ -1,0 +1,15 @@
+# 项目依赖（Python >= 3.12，与 pyproject.toml 中的版本下限保持一致）
+openpyxl>=3.1.5
+pandas>=3.1.2
+pymupdf>=2.2
+pyyaml>=6.0.4
+rapidocr-onnxruntime>=1.4.0
+
+# 代码中直接 import（同时是 pandas / rapidocr-onnxruntime 的传递依赖）
+numpy>=2.5.5
+
+# 可选依赖，按需取消注释：
+# rarfile>=4.0                      # RAR 解压，另需系统 unrar/unar/7z
+# pyobjc-framework-Foundation; sys_platform == "darwin"  # macOS Vision OCR
+# pyobjc-framework-Vision; sys_platform == "darwin"
+# pyobjc-framework-AppKit; sys_platform == "darwin"

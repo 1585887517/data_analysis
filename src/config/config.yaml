@@ -1,0 +1,190 @@
+# 数据分析项目统一配置（各脚本按「命令行参数 > 本文件 > 代码内置默认」取值）
+#
+# 所有相对路径均以项目根目录（含 pyproject.toml 的目录）为基准；
+# 跨平台部署（换机器 / 换服务器）时只需改本文件，不用改代码。
+# 也可用环境变量 DATA_ANALYSIS_CONFIG 指定其他配置文件路径。
+#
+# 切换大模型后端只需改下面 llm 段：
+#   本地 Ollama            base_url: http://localhost:11434/v1    api_key: ollama（任意非空）
+#   OpenAI                 base_url: https://api.openai.com/v1     api_key: sk-xxx
+#   其他 OpenAI 兼容服务    base_url: https://your-host/v1          api_key: 对应密钥
+
+# ============================================================
+# 大模型（core/classification/* 与 src/llm 包）
+# 优先级：命令行参数 > 本段 > 环境变量（LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）> 内置默认
+# ============================================================
+llm:
+  # local ollama
+  # base_url: http://localhost:11434/v1
+  # api_key: ollama
+  # model: qwen3.8:latest
+  # fallback_model: qwen3.8:latest
+
+  # remote llm
+  # base_url: http://172.20.30.47:8899/v1
+  # api_key: sk-bNZhnhFm8ZG04y5_ZPV63QacH5bKKavCRqsRK_P0yM8o8iu-fExoVrhvfuI
+  # model: Qwen3.8-27B-FP8
+  # fallback_model: Qwen3.8-27B-FP8
+
+  vision: true
+  # 页面图片最长边像素（vision 为 true 时生效）
+  max_edge: 1600
+  # 视觉模型最多渲染前几页图片；全文文本不受此限制
+  max_vision_pages: 20
+  # 单次请求超时秒数；本地大模型首次加载较慢，建议放大
+  timeout: 300
+  # 通读全文后送给模型的正文上限（字符数）
+  max_text_chars: 12000
+  # Excel 全文抽取上限（行/列），避免超大表格拖慢分类
+  max_xlsx_rows: 2000
+  max_xlsx_cols: 50
+  # OCR 语言：优先用纯 Python 的 rapidocr-onnxruntime（uv sync 安装，无需 sudo）；
+  # 其次才用 PyMuPDF 的 tesseract 通道（该通道才需要本语言和 tesseract 系统包）
+  ocr_languages: eng+chi_sim
+  # 每页文本少于该字符数时尝试 OCR，避免把扫描件当成空文档
+  ocr_min_chars: 50
+  # service manual 只在文档开头（前几页）文本中匹配，避免正文后段引用造成误判
+  keyword_scan_chars: 8000
+  # 打印每个文件的文本/图片抽取诊断（排查 Ubuntu 上报“缺少可识别内容”时打开）
+  verbose: false
+
+# ============================================================
+# 通用
+# ============================================================
+common:
+  # 并行任务数上限（MD5 计算 / PDF 拆分等；实际不超过 CPU 核数）
+  jobs: 16
+
+# ============================================================
+# 文件分类（core/classification/classify_files.py / llm_classify.py）
+# ============================================================
+classify:
+  # 待分类目录（相对项目根目录，其下应有 TV/PD/MNT 一级目录）
+  input: "2026-11-23"
+  # 分类结果根目录
+  output_dir: output/classified
+  # llm_classify.py 单独运行时处理的默认分支
+  default_branch: TV
+  # 大模型判定缓存文件名（位于分类结果目录下）
+  llm_decisions_file: llm_decisions.json
+  # 大模型判定失败记录文件名（位于分类结果目录下）
+  llm_failures_file: llm_failures.json
+
+# ============================================================
+# PDF 章节拆分（core/split/split_by_chapter.py）
+# ============================================================
+split:
+  # 默认输入 PDF（相对路径优先按当前目录、其次项目根目录查找）
+  input_pdf: test.pdf
+  # 拆分结果输出目录
+  output_dir: output/split_by_chapter
+  # 以书签的第几层作为章节（书签不存在该层时自动取最浅层）
+  level: 1
+  # 无法识别章节时的兜底切分页数
+  pages_per_file: 20
+  # 章节标题转文件名的最大长度
+  max_filename_len: 150
+  # ---- 章节识别参数（一般不需要改） ----
+  # 正文字号采样页数
+  body_sample_pages: 80
+  # 标题字号至少是正文字号的多少倍
+  heading_size_ratio: 1.15
+  # 标题必须位于页面上部该比例区域内
+  heading_top_ratio: 0.35
+  # 章节标题字号相对最大标题字号的容差
+  heading_size_tolerance: 0.85
+  # 少于该数量视为识别失败，继续尝试下一策略
+  min_chapters: 2
+  # 目录页最多检查前几页
+  toc_scan_pages: 15
+  # 目录页最少需要命中多少条「标题……页码」
+  toc_min_lines: 3
+  # 目录条目与正文标题的相似度阈值
+  toc_entry_score: 0.62
+  # 无文本内容页面的判定阈值（字符数，用于提示扫描版 PDF）
+  scanned_text_threshold: 30
+
+# ============================================================
+# 拆分校验（core/split/compare_split.py）
+# ============================================================
+compare:
+  # 像素比对分辨率，越高越严格但越慢
+  dpi: 100
+  # 每个文件最多展示多少条不一致明细
+  max_detail_per_file: 5
+
+# ============================================================
+# 批量流水线（core/split/batch_split.py）
+# ============================================================
+batch_split:
+  # 待处理 PDF 所在目录（会递归查找）
+  input: "2026-11-23"
+  # 去重后 PDF 的存放目录
+  pdf_dir: pdfs
+  # 拆分结果与报告的根目录
+  output_dir: output
+  # 压缩包解压目录名（位于输出目录下）
+  extract_dir_name: _extracted
+  # 嵌套压缩包最多展开的层数
+  max_archive_depth: 3
+  # 文本指纹去重时，文档至少需要的字符数（避免扫描件误判为重复）
+  min_text_chars: 500
+
+# ============================================================
+# 按去重统计批量拆分（core/split/batch_split_stats.py）
+# ============================================================
+batch_split_stats:
+  # 去重统计结果所在目录（取其中最新的一个 xlsx）
+  stats_dir: output/dedup_file_stats
+  # 去重后 PDF 的存放目录
+  pdf_dir: pdfs
+  # pdfs 下按有无章节划分的两个子目录名
+  has_chapter_dir: 有章节
+  no_chapter_dir: 无章节
+  # 章节拆分结果目录（统计 Excel 也写在该目录下）
+  split_dir: output/split
+  # 以书签第几层作为章节
+  level: 1
+
+# ============================================================
+# 去重统计（utils/dedup_file_stats.py）
+# ============================================================
+dedup:
+  # 待统计目录（相对项目根目录，会递归遍历）
+  input: "2026-11-23"
+  # 输出目录（Excel 写入该目录）
+  output_dir: output/dedup_file_stats
+
+# ============================================================
+# 解压工具（utils/extract_archives.py）
+# ============================================================
+extract_archives:
+  # 待解压目录（相对项目根目录）
+  target: "2026-11-23"
+
+# ============================================================
+# 数据流水线（pipeline.py：分类 → 拆分 → 再分类 → 提取）
+# ============================================================
+pipeline:
+  # 输入目录（缺省回退 classify.input）
+  input: "2026-11-23"
+  # 流水线输出根目录（分类/拆分/提取结果都写在其下）
+  output_dir: output/pipeline
+  # 阶段 1 分类时是否启用大模型兜底
+  llm: true
+  # 各阶段开关（false 的阶段直接跳过；命令行 --skip 可临时跳过）
+  stage_classify: true
+  stage_split: true
+  stage_reclassify: true
+  stage_extract: true
+
+# ============================================================
+# OCR（core/split/ocr.py，macOS Vision，供章节识别使用）
+# ============================================================
+ocr:
+  # 需要识别的语言（繁体/简体中文 + 英文）
+  languages: [zh-Hant, zh-Hans, en-US]
+  # 渲染 DPI
+  dpi: 200
+  # OCR 结果缓存目录（相对项目根目录）
+  cache_dir: output/.cache/vision_ocr
