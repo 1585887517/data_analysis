@@ -1686,6 +1686,35 @@ def _find_marker_image_rect(page: pymupdf.Page, marker_rect: pymupdf.Rect) -> py
     return best
 
 
+def _ascii_filename(name: str, fallback_index: int = 0) -> str:
+    """生成 PDF /F 字段所需的 ASCII 兼容文件名（/UF 保留完整 Unicode 文件名）。"""
+
+    stem = Path(name).stem
+    suffix = Path(name).suffix
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_")
+    safe_suffix = re.sub(r"[^A-Za-z0-9.]+", "", suffix)
+    if not safe_stem:
+        safe_stem = f"attachment_{fallback_index}"
+    return f"{safe_stem}{safe_suffix}"
+
+
+def _embedded_mime_subtype(filename: str) -> str:
+    """返回 PDF /EmbeddedFile /Subtype 的转义 MIME 类型。"""
+
+    ext = Path(filename).suffix.lower()
+    mapping = {
+        ".pdf": "/application#2Fpdf",
+        ".xlsx": "/application#2Fvnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xls": "/application#2Fvnd.ms-excel",
+        ".docx": "/application#2Fvnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".doc": "/application#2Fmsword",
+        ".pptx": "/application#2Fvnd.openxmlformats-officedocument.presentationml.presentation",
+        ".ppt": "/application#2Fvnd.ms-powerpoint",
+        ".zip": "/application#2Fzip",
+    }
+    return mapping.get(ext, "/application#2Foctet-stream")
+
+
 def _attach_ole_annotations(
     pdf_path: Path, ole_entries: list[tuple[str, bytes, str]]
 ) -> int:
@@ -1699,8 +1728,9 @@ def _attach_ole_annotations(
     try:
         pages_to_redact: set[int] = set()
         for idx, (filename, data, desc) in enumerate(ole_entries):
+            ascii_name = _ascii_filename(filename, idx + 1)
+            mime_subtype = _embedded_mime_subtype(filename)
             marker = f"__EMB_{idx}__"
-            placed = False
             for pno in range(doc.page_count):
                 page = doc[pno]
                 rects = page.search_for(marker)
@@ -1709,24 +1739,40 @@ def _attach_ole_annotations(
                 marker_rect = rects[0]
                 icon_rect = _find_marker_image_rect(page, marker_rect)
                 if icon_rect is not None:
-                    # 放在图标右上角，既保留原图标又可直接点击/双击打开
-                    ax = min(max(icon_rect.x1 - 12, 4.0), page.rect.width - 20.0)
-                    ay = min(max(icon_rect.y0, 4.0), page.rect.height - 20.0)
+                    anchor = icon_rect.tl
                 else:
-                    ax = min(max(marker_rect.x0, 4.0), page.rect.width - 20.0)
-                    ay = min(max(marker_rect.y0 - 14, 4.0), page.rect.height - 20.0)
+                    anchor = pymupdf.Point(
+                        min(max(marker_rect.x0, 4.0), page.rect.width - 20.0),
+                        min(max(marker_rect.y0 - 14, 4.0), page.rect.height - 20.0),
+                    )
 
                 try:
-                    page.add_file_annot(
-                        (ax, ay),
+                    annot = page.add_file_annot(
+                        anchor,
                         data,
-                        filename,
+                        ascii_name,
                         ufilename=filename,
                         desc=desc,
                         icon="Paperclip",
                     )
+                    if icon_rect is not None:
+                        annot.set_opacity(0.0)
+                        annot.update()
+                        h = page.rect.height
+                        pdf_rect = (
+                            f"[ {icon_rect.x0:.2f} {h - icon_rect.y1:.2f} "
+                            f"{icon_rect.x1:.2f} {h - icon_rect.y0:.2f} ]"
+                        )
+                        doc.xref_set_key(annot.xref, "Rect", pdf_rect)
+
+                    ef_ref = doc.xref_get_key(annot.xref, "FS/EF/F")
+                    if ef_ref[0] == "xref":
+                        sx = int(ef_ref[1].split()[0])
+                        doc.xref_set_key(sx, "Type", "/EmbeddedFile")
+                        doc.xref_set_key(sx, "Subtype", mime_subtype)
+                        doc.xref_set_key(annot.xref, "FS/EF/UF", ef_ref[1])
+
                     attached_pages += 1
-                    placed = True
                 except Exception:
                     pass
 
@@ -1737,7 +1783,7 @@ def _attach_ole_annotations(
 
             try:
                 doc.embfile_add(
-                    filename, data, filename=filename, ufilename=filename, desc=desc
+                    filename, data, filename=ascii_name, ufilename=filename, desc=desc
                 )
             except Exception:
                 pass

@@ -1279,6 +1279,16 @@ def _collect_annot_attachment_names(doc: pymupdf.Document) -> set[str]:
     return names
 
 
+def _ascii_filename(name: str, fallback_index: int = 0) -> str:
+    stem = Path(name).stem
+    suffix = Path(name).suffix
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_")
+    safe_suffix = re.sub(r"[^A-Za-z0-9.]+", "", suffix)
+    if not safe_stem:
+        safe_stem = f"attachment_{fallback_index}"
+    return f"{safe_stem}{safe_suffix}"
+
+
 def _copy_embedded_files(
     source: pymupdf.Document,
     target: pymupdf.Document,
@@ -1303,7 +1313,7 @@ def _copy_embedded_files(
                 target.embfile_add(
                     fname,
                     data,
-                    filename=fname,
+                    filename=_ascii_filename(fname, len(added) + 1),
                     ufilename=fname,
                     desc=info.get("description") or "",
                 )
