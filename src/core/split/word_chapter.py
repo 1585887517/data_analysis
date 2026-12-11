@@ -565,9 +565,10 @@ def _parse_ole10native(raw: bytes) -> tuple[str, bytes]:
     """
 
     label = ""
-    end = raw.find(b"\x00", 8)
-    if 8 < end < 256:
-        label = _decode_ansi(raw[8:end])
+    start = 6 if len(raw) > 6 and raw[6:7] != b"\x00" else 8
+    end = raw.find(b"\x00", start)
+    if start < end < 256:
+        label = _decode_ansi(raw[start:end])
 
     for signature in (b"%PDF", b"PK\x03\x04", b"\xd0\xcf\x11\xe0"):
         offset = raw.find(signature)
@@ -1427,6 +1428,335 @@ def find_libreoffice() -> str | None:
     return None
 
 
+def _parse_xml_preserving_ns(xml_bytes: bytes) -> ET.Element:
+    """解析 XML 并保留所有原始命名空间前缀，避免 mc:Ignorable 失效。"""
+
+    for _, (prefix, uri) in ET.iterparse(io.BytesIO(xml_bytes), events=["start-ns"]):
+        ET.register_namespace(prefix, uri)
+    return ET.fromstring(xml_bytes)
+
+
+def _strip_headers_footers_xml(doc_root: ET.Element) -> int:
+    """移除 Word 节属性中的页眉/页脚引用，保留正文内容不变。"""
+
+    removed = 0
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    targets = {f"{{{w_ns}}}headerReference", f"{{{w_ns}}}footerReference"}
+    for sect in doc_root.iter(f"{{{w_ns}}}sectPr"):
+        for child in list(sect):
+            if child.tag in targets:
+                sect.remove(child)
+                removed += 1
+    return removed
+
+
+def _paragraph_plain_text(p_elem: ET.Element) -> str:
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    return "".join(node.text or "" for node in p_elem.iter(f"{{{w_ns}}}t")).strip()
+
+
+def _inject_chapter_page_breaks_xml(
+    doc_root: ET.Element, chapter_titles: list[str]
+) -> int:
+    """为每个章节标题段落添加段前分页，确保拆分时章节边界不跨页、不丢内容。"""
+
+    if not chapter_titles:
+        return 0
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    body = doc_root.find(f"{{{w_ns}}}body")
+    if body is None:
+        return 0
+
+    def _norm(text: str) -> str:
+        return re.sub(r"\s+", "", text).strip().casefold()
+
+    targets = [_norm(title) for title in chapter_titles if title.strip()]
+    if not targets:
+        return 0
+
+    cursor = 0
+    inserted = 0
+    seen_non_empty = False
+    for child in body:
+        if child.tag != f"{{{w_ns}}}p":
+            if child.tag == f"{{{w_ns}}}tbl":
+                seen_non_empty = True
+            continue
+        text = _paragraph_plain_text(child)
+        if not text:
+            continue
+        norm_text = _norm(text)
+        # 跳过目录行（含引导符+页码）
+        if _TOC_LEADER_RE.search(text):
+            seen_non_empty = True
+            continue
+
+        target = targets[cursor]
+        # 兼容自动编号标题：detect_word_chapters 可能在标题前补了编号，因此允许后缀匹配
+        matched = norm_text == target or (
+            len(norm_text) >= 2 and target.endswith(norm_text)
+        )
+        if matched:
+            if seen_non_empty:
+                ppr = child.find(f"{{{w_ns}}}pPr")
+                if ppr is None:
+                    ppr = ET.Element(f"{{{w_ns}}}pPr")
+                    child.insert(0, ppr)
+                if ppr.find(f"{{{w_ns}}}pageBreakBefore") is None:
+                    ET.SubElement(ppr, f"{{{w_ns}}}pageBreakBefore")
+                    inserted += 1
+            cursor += 1
+            if cursor >= len(targets):
+                break
+        seen_non_empty = True
+    return inserted
+
+
+def _inject_ole_markers_xml(
+    doc_root: ET.Element,
+    archive: zipfile.ZipFile,
+    relations: dict[str, str],
+) -> list[tuple[str, bytes, str]]:
+    """为每个内嵌 OLE 对象提取附件并注入不可见定位标记，返回 [(文件名, 数据, 描述)]。"""
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    o_ns = "urn:schemas-microsoft-com:office:office"
+    r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+    entries: list[tuple[str, bytes, str]] = []
+    used_names: set[str] = set()
+    used_targets: set[str] = set()
+
+    def _next_unique_name(name: str) -> str:
+        if name not in used_names:
+            used_names.add(name)
+            return name
+        stem, suffix = Path(name).stem, Path(name).suffix
+        counter = 2
+        while f"{stem}_{counter}{suffix}" in used_names:
+            counter += 1
+        unique = f"{stem}_{counter}{suffix}"
+        used_names.add(unique)
+        return unique
+
+    for p_elem in doc_root.iter(f"{{{w_ns}}}p"):
+        children = list(p_elem)
+        offset = 0
+        for orig_idx, child in enumerate(children):
+            ole_nodes = list(child.iter(f"{{{o_ns}}}OLEObject"))
+            if not ole_nodes:
+                continue
+            for ole in ole_nodes:
+                rid = ole.attrib.get(f"{{{r_ns}}}id") or ole.attrib.get("id") or ""
+                progid = ole.attrib.get("ProgID", "")
+                rel_target = relations.get(rid, "")
+                if not rel_target:
+                    continue
+                zip_member = (
+                    rel_target.lstrip("/")
+                    if rel_target.startswith("word/")
+                    else posixpath.normpath(posixpath.join("word", rel_target))
+                )
+                try:
+                    raw = archive.read(zip_member)
+                except KeyError:
+                    continue
+                extracted = _ole_attachment(raw, progid)
+                if not extracted:
+                    continue
+                label, payload = extracted
+                if not label:
+                    label = f"{Path(zip_member).stem}{_sniff_extension(payload, progid)}"
+                filename = _next_unique_name(label)
+                used_targets.add(zip_member)
+
+                marker_idx = len(entries)
+                entries.append((filename, payload, f"Word 内嵌文档：{filename}"))
+
+                r_mark = ET.Element(f"{{{w_ns}}}r")
+                rpr = ET.SubElement(r_mark, f"{{{w_ns}}}rPr")
+                ET.SubElement(rpr, f"{{{w_ns}}}color", {f"{{{w_ns}}}val": "FFFFFF"})
+                ET.SubElement(rpr, f"{{{w_ns}}}sz", {f"{{{w_ns}}}val": "2"})
+                ET.SubElement(rpr, f"{{{w_ns}}}szCs", {f"{{{w_ns}}}val": "2"})
+                t_elem = ET.SubElement(r_mark, f"{{{w_ns}}}t")
+                t_elem.text = f"__EMB_{marker_idx}__"
+                p_elem.insert(orig_idx + 1 + offset, r_mark)
+                offset += 1
+
+    # 兜底：补齐未被 document.xml 直接引用的 embeddings
+    for name in archive.namelist():
+        if name in used_targets or not re.match(r"word/embeddings/oleObject\d+\.bin$", name, re.I):
+            continue
+        try:
+            extracted = _ole_attachment(archive.read(name), "")
+        except (KeyError, OSError, RuntimeError):
+            continue
+        if not extracted:
+            continue
+        label, payload = extracted
+        if not label:
+            label = f"{Path(name).stem}{_sniff_extension(payload, '')}"
+        filename = _next_unique_name(label)
+        entries.append((filename, payload, f"Word 内嵌文档：{filename}"))
+
+    return entries
+
+
+def _prepare_docx_for_libreoffice(
+    source: Path,
+    work_dir: Path,
+    level: int,
+    *,
+    strip_headers_footers: bool = False,
+    split_on_chapters: bool = True,
+) -> tuple[Path, list[tuple[str, bytes, str]]]:
+    """预处理 docx 副本：可选去页眉页脚、章节分页对齐、注入内嵌对象定位标记。"""
+
+    docx_path = ensure_docx(source, work_dir)
+    chapter_titles: list[str] = []
+    if split_on_chapters:
+        try:
+            parsed = parse_docx(docx_path, source)
+            chapters = detect_word_chapters(parsed.blocks, level)
+            chapter_titles = [title for _, title in chapters]
+        except Exception:
+            chapter_titles = []
+
+    prepared = work_dir / f"{source.stem}.docx"
+    if prepared.resolve() == docx_path.resolve():
+        prepared = work_dir / f"{source.stem}_prepared.docx"
+
+    ole_entries: list[tuple[str, bytes, str]] = []
+    with zipfile.ZipFile(docx_path) as zin:
+        doc_bytes = zin.read("word/document.xml")
+        doc_root = _parse_xml_preserving_ns(doc_bytes)
+        relations = _read_relations(zin)
+
+        if strip_headers_footers:
+            removed = _strip_headers_footers_xml(doc_root)
+            if removed:
+                print(f"[信息] 已移除 Word 页眉/页脚引用：{removed} 处")
+
+        if chapter_titles:
+            breaks = _inject_chapter_page_breaks_xml(doc_root, chapter_titles)
+            if breaks:
+                print(f"[信息] 已为 {breaks} 个章节标题添加段前分页")
+
+        ole_entries = _inject_ole_markers_xml(doc_root, zin, relations)
+        new_doc_bytes = ET.tostring(doc_root, encoding="utf-8", xml_declaration=True)
+
+        with zipfile.ZipFile(prepared, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                if item.filename == "word/document.xml":
+                    zout.writestr(item, new_doc_bytes)
+                else:
+                    zout.writestr(item, zin.read(item.filename))
+
+    return prepared, ole_entries
+
+
+def _find_marker_image_rect(page: pymupdf.Page, marker_rect: pymupdf.Rect) -> pymupdf.Rect | None:
+    """在标记矩形附近查找内嵌对象的预览图标矩形。"""
+
+    best: pymupdf.Rect | None = None
+    best_dist = float("inf")
+    for img in page.get_images(full=True):
+        xref = img[0]
+        try:
+            rects = page.get_image_rects(xref)
+        except Exception:
+            continue
+        for rect in rects:
+            if rect.is_empty or rect.width < 8 or rect.height < 8:
+                continue
+            # 跳过整页背景图
+            if rect.width > page.rect.width * 0.85 and rect.height > page.rect.height * 0.85:
+                continue
+            # 优先匹配与标记同一行或紧邻左侧的图标
+            v_overlap = min(rect.y1, marker_rect.y1 + 10) - max(rect.y0, marker_rect.y0 - 60)
+            if v_overlap <= 0:
+                continue
+            dx = max(0.0, marker_rect.x0 - rect.x1, rect.x0 - marker_rect.x1)
+            dy = abs(rect.y1 - marker_rect.y1)
+            dist = dx + dy * 0.5
+            if dx <= 120 and dist < best_dist:
+                best_dist = dist
+                best = rect
+    return best
+
+
+def _attach_ole_annotations(
+    pdf_path: Path, ole_entries: list[tuple[str, bytes, str]]
+) -> int:
+    """在 PDF 对应页面位置添加可点击的文件附件批注，并同步写入文档级附件列表。"""
+
+    if not ole_entries:
+        return 0
+
+    doc = pymupdf.open(pdf_path)
+    attached_pages = 0
+    try:
+        pages_to_redact: set[int] = set()
+        for idx, (filename, data, desc) in enumerate(ole_entries):
+            marker = f"__EMB_{idx}__"
+            placed = False
+            for pno in range(doc.page_count):
+                page = doc[pno]
+                rects = page.search_for(marker)
+                if not rects:
+                    continue
+                marker_rect = rects[0]
+                icon_rect = _find_marker_image_rect(page, marker_rect)
+                if icon_rect is not None:
+                    # 放在图标右上角，既保留原图标又可直接点击/双击打开
+                    ax = min(max(icon_rect.x1 - 12, 4.0), page.rect.width - 20.0)
+                    ay = min(max(icon_rect.y0, 4.0), page.rect.height - 20.0)
+                else:
+                    ax = min(max(marker_rect.x0, 4.0), page.rect.width - 20.0)
+                    ay = min(max(marker_rect.y0 - 14, 4.0), page.rect.height - 20.0)
+
+                try:
+                    page.add_file_annot(
+                        (ax, ay),
+                        data,
+                        filename,
+                        ufilename=filename,
+                        desc=desc,
+                        icon="Paperclip",
+                    )
+                    attached_pages += 1
+                    placed = True
+                except Exception:
+                    pass
+
+                for r in rects:
+                    page.add_redact_annot(r, fill=None)
+                pages_to_redact.add(pno)
+                break
+
+            try:
+                doc.embfile_add(
+                    filename, data, filename=filename, ufilename=filename, desc=desc
+                )
+            except Exception:
+                pass
+
+        for pno in pages_to_redact:
+            try:
+                doc[pno].apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+            except Exception:
+                pass
+
+        tmp_out = pdf_path.with_suffix(".att.pdf")
+        doc.save(str(tmp_out), garbage=3, deflate=True)
+        tmp_out.replace(pdf_path)
+    finally:
+        doc.close()
+
+    return attached_pages
+
+
 def extract_word_attachments(source: Path) -> list[tuple[str, bytes]]:
     """从 docx 中提取 OLE 内嵌对象，作为 PDF 附件补进转换结果。"""
 
@@ -1457,7 +1787,14 @@ def extract_word_attachments(source: Path) -> list[tuple[str, bytes]]:
         return result
 
 
-def render_word_with_libreoffice(source: Path, target: Path) -> int:
+def render_word_with_libreoffice(
+    source: Path,
+    target: Path,
+    level: int = 1,
+    *,
+    strip_headers_footers: bool = False,
+    split_on_chapters: bool = True,
+) -> int:
     """高保真引擎：用 LibreOffice 原生导出 PDF（Word 排版），返回书签数量。"""
 
     soffice = find_libreoffice()
@@ -1471,6 +1808,13 @@ def render_word_with_libreoffice(source: Path, target: Path) -> int:
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="word_lo_") as tmp:
         work = Path(tmp)
+        prepared, ole_entries = _prepare_docx_for_libreoffice(
+            source,
+            work,
+            level,
+            strip_headers_footers=strip_headers_footers,
+            split_on_chapters=split_on_chapters,
+        )
         command = [
             soffice,
             "--headless",
@@ -1479,7 +1823,7 @@ def render_word_with_libreoffice(source: Path, target: Path) -> int:
             "pdf:writer_pdf_Export",
             "--outdir",
             str(work),
-            str(source),
+            str(prepared),
         ]
         try:
             completed = subprocess.run(
@@ -1493,33 +1837,33 @@ def render_word_with_libreoffice(source: Path, target: Path) -> int:
         except (OSError, subprocess.SubprocessError) as exc:
             raise SystemExit(f"LibreOffice 转换失败：{exc}") from exc
 
-        generated = work / f"{source.stem}.pdf"
+        generated = work / f"{prepared.stem}.pdf"
         if completed.returncode != 0 or not generated.is_file():
             detail = (completed.stderr or completed.stdout or "").strip()[:300]
             raise SystemExit(f"LibreOffice 未能导出 PDF：{detail or '未知错误'}")
         generated.replace(target)
 
+    if ole_entries:
+        _attach_ole_annotations(target, ole_entries)
+
     doc = pymupdf.open(target)
     try:
         toc = doc.get_toc(simple=True)
-        # LibreOffice 默认按 Word 标题样式导出书签；缺失时交给后续章节识别策略
-        attachments = extract_word_attachments(source)
-        for name, data in attachments:
-            try:
-                doc.embfile_add(name, data, filename=name, desc="Word 内嵌对象")
-            except Exception:
-                continue
-        if attachments:
-            doc.saveIncr()
     finally:
         doc.close()
 
-    print(f"[信息] LibreOffice 导出 PDF：{len(toc)} 个书签，{len(attachments)} 个内嵌附件")
+    print(f"[信息] LibreOffice 导出 PDF：{len(toc)} 个书签，{len(ole_entries)} 个内嵌附件")
     return len(toc)
 
 
 def render_word_to_pdf(
-    source: Path, target: Path, level: int = 1, engine: str = "auto"
+    source: Path,
+    target: Path,
+    level: int = 1,
+    engine: str = "auto",
+    *,
+    strip_headers_footers: bool = False,
+    split_on_chapters: bool = True,
 ) -> int:
     """Word -> 中间 PDF。
 
@@ -1537,7 +1881,13 @@ def render_word_to_pdf(
     use_lo = choice == "libreoffice" or (choice == "auto" and find_libreoffice())
     if use_lo:
         print(f"[信息] Word→PDF 引擎：LibreOffice（原生排版，{source}）")
-        bookmarks = render_word_with_libreoffice(source, target)
+        bookmarks = render_word_with_libreoffice(
+            source,
+            target,
+            level=level,
+            strip_headers_footers=strip_headers_footers,
+            split_on_chapters=split_on_chapters,
+        )
     else:
         print(f"[信息] Word→PDF 引擎：Story 内置渲染（{source}）")
         bookmarks = render_word_with_story(source, target, level)

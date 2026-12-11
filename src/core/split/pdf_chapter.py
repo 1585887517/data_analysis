@@ -1263,23 +1263,78 @@ def _repair_attachment_name(name: str) -> str:
         return name
 
 
-def _copy_embedded_files(source: pymupdf.Document, target: pymupdf.Document) -> None:
-    """把源文档的内嵌附件复制到拆分后的小 PDF（insert_pdf 不会带过去）。"""
+def _collect_annot_attachment_names(doc: pymupdf.Document) -> set[str]:
+    """收集文档所有页面中 FileAttachment 批注的附件名（用于区分未定位的文档级附件）。"""
+
+    names: set[str] = set()
+    for pno in range(doc.page_count):
+        page = doc[pno]
+        for annot in page.annots() or []:
+            if annot.type[0] != pymupdf.PDF_ANNOT_FILE_ATTACHMENT:
+                continue
+            info = annot.file_info or {}
+            raw_name = info.get("filename") or info.get("ufilename") or ""
+            if raw_name:
+                names.add(_repair_attachment_name(raw_name))
+    return names
+
+
+def _copy_embedded_files(
+    source: pymupdf.Document,
+    target: pymupdf.Document,
+    placed_names: set[str] | None = None,
+) -> None:
+    """把本分册页面上的附件及未定位的源文档附件写入拆分后的小 PDF。"""
+
+    added: set[str] = set()
+    for pno in range(target.page_count):
+        page = target[pno]
+        for annot in page.annots() or []:
+            if annot.type[0] != pymupdf.PDF_ANNOT_FILE_ATTACHMENT:
+                continue
+            info = annot.file_info or {}
+            fname = _repair_attachment_name(
+                info.get("ufilename") or info.get("filename") or ""
+            )
+            if not fname or fname in added:
+                continue
+            try:
+                data = annot.get_file()
+                target.embfile_add(
+                    fname,
+                    data,
+                    filename=fname,
+                    ufilename=fname,
+                    desc=info.get("description") or "",
+                )
+                added.add(fname)
+            except Exception:
+                continue
 
     try:
         names = source.embfile_names()
     except Exception:
         return
+
+    skip = placed_names or set()
     for name in names:
+        repaired = _repair_attachment_name(name)
+        if repaired in added or repaired in skip:
+            continue
         try:
             info = source.embfile_info(name)
+            fname = _repair_attachment_name(info.get("filename") or name)
+            uname = _repair_attachment_name(info.get("ufilename") or fname)
+            if fname in skip or uname in skip:
+                continue
             target.embfile_add(
-                _repair_attachment_name(name),
+                repaired,
                 source.embfile_get(name),
-                filename=_repair_attachment_name(info.get("filename") or name),
-                ufilename=_repair_attachment_name(info.get("ufilename") or name),
+                filename=fname,
+                ufilename=uname,
                 desc=info.get("desc") or "",
             )
+            added.add(repaired)
         except Exception:
             continue
 
@@ -1291,6 +1346,7 @@ def write_chapters(
 ) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     toc = pdf.doc.get_toc(simple=True)
+    placed_names = _collect_annot_attachment_names(pdf.doc)
     used_names: set[str] = set()
     written: list[Path] = []
 
@@ -1307,7 +1363,7 @@ def write_chapters(
         chunk = pymupdf.open()
         try:
             chunk.insert_pdf(pdf.doc, from_page=chapter.start, to_page=chapter.end)
-            _copy_embedded_files(pdf.doc, chunk)
+            _copy_embedded_files(pdf.doc, chunk, placed_names)
             chunk.set_metadata(chapter_metadata(pdf.doc.metadata, chapter.title))
 
             bookmarks = toc_slice(toc, chapter)

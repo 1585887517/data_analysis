@@ -413,6 +413,7 @@ def split_document(
     llm_api_key: str | None = None,
     llm_model: str | None = None,
     word_engine: str = "auto",
+    strip_headers_footers: bool | None = None,
 ) -> SplitResult:
     """拆分单个文档并返回结构化结果。
 
@@ -448,11 +449,21 @@ def split_document(
     if src.suffix.lower() in WORD_SUFFIXES:
         from word_chapter import render_word_to_pdf
 
+        strip_hf = (
+            bool(cfg("split", "strip_headers_footers", False))
+            if strip_headers_footers is None
+            else strip_headers_footers
+        )
         with tempfile.TemporaryDirectory(prefix="split_word_") as tmp:
             intermediate = Path(tmp) / f"{src.stem}.pdf"
             print(f"[信息] Word 输入，先转换为中间 PDF：{src}")
             bookmarks = render_word_to_pdf(
-                src, intermediate, chapter_level, engine=word_engine
+                src,
+                intermediate,
+                chapter_level,
+                engine=word_engine,
+                strip_headers_footers=strip_hf,
+                split_on_chapters=True,
             )
             print(f"[信息] 已写入 {bookmarks} 个章节书签")
             pdf = PdfDocument(intermediate, password)
@@ -524,6 +535,19 @@ def parse_args() -> argparse.Namespace:
         choices=("auto", "libreoffice", "story"),
         help="Word→PDF 引擎：auto 优先 LibreOffice 原生转换，story 为内置渲染",
     )
+    parser.add_argument(
+        "--strip-headers-footers",
+        dest="strip_headers_footers",
+        action="store_true",
+        default=None,
+        help="Word 拆分时去掉页眉和页脚（正文内容不变）",
+    )
+    parser.add_argument(
+        "--keep-headers-footers",
+        dest="strip_headers_footers",
+        action="store_false",
+        help="Word 拆分时保留页眉和页脚",
+    )
     return parser.parse_args()
 
 
@@ -545,6 +569,7 @@ def main() -> None:
         llm_api_key=args.llm_api_key,
         llm_model=args.llm_model,
         word_engine=args.word_engine,
+        strip_headers_footers=args.strip_headers_footers,
     )
 
     print("-" * 72)

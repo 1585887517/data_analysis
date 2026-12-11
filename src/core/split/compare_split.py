@@ -510,10 +510,29 @@ def parse_args() -> argparse.Namespace:
         choices=("auto", "libreoffice", "story"),
         help="Word→PDF 引擎，需与拆分时保持一致",
     )
+    parser.add_argument(
+        "--strip-headers-footers",
+        dest="strip_headers_footers",
+        action="store_true",
+        default=None,
+        help="比对 Word 时去掉页眉和页脚（需与拆分时保持一致）",
+    )
+    parser.add_argument(
+        "--keep-headers-footers",
+        dest="strip_headers_footers",
+        action="store_false",
+        help="比对 Word 时保留页眉和页脚",
+    )
     return parser.parse_args()
 
 
-def prepare_original(path: Path, work_dir: Path, word_engine: str = "auto") -> Path:
+def prepare_original(
+    path: Path,
+    work_dir: Path,
+    word_engine: str = "auto",
+    *,
+    strip_headers_footers: bool = False,
+) -> Path:
     """原文档为 Word 时按指定引擎转为中间 PDF，PDF 直接返回原路径。"""
 
     if path.suffix.lower() not in WORD_SUFFIXES:
@@ -523,7 +542,13 @@ def prepare_original(path: Path, work_dir: Path, word_engine: str = "auto") -> P
 
     target = work_dir / f"{path.stem}.pdf"
     print(f"[信息] 原文档为 Word，先转换为 PDF 用于比对：{path}")
-    render_word_to_pdf(path, target, engine=word_engine)
+    render_word_to_pdf(
+        path,
+        target,
+        engine=word_engine,
+        strip_headers_footers=strip_headers_footers,
+        split_on_chapters=True,
+    )
     return target
 
 
@@ -537,6 +562,7 @@ def compare_document(
     json_path: str | Path | None = None,
     page_ranges: list[tuple[int, int]] | None = None,
     word_engine: str = "auto",
+    strip_headers_footers: bool | None = None,
 ) -> dict:
     """比对拆分结果与原文档，返回结构化结果；原文档支持 PDF 与 Word。
 
@@ -562,8 +588,18 @@ def compare_document(
     if not split_files:
         raise SystemExit(f"拆分目录中没有 PDF：{target_dir}")
 
+    strip_hf = (
+        bool(cfg("split", "strip_headers_footers", False))
+        if strip_headers_footers is None
+        else strip_headers_footers
+    )
     with tempfile.TemporaryDirectory(prefix="compare_word_") as tmp:
-        pdf_path = prepare_original(original, Path(tmp), word_engine=word_engine)
+        pdf_path = prepare_original(
+            original,
+            Path(tmp),
+            word_engine=word_engine,
+            strip_headers_footers=strip_hf,
+        )
         try:
             source = pymupdf.open(pdf_path)
         except Exception as exc:
@@ -661,6 +697,7 @@ def main() -> None:
         password=args.password,
         json_path=args.json,
         word_engine=args.word_engine,
+        strip_headers_footers=args.strip_headers_footers,
     )
     sys.exit(0 if summary["passed"] else 1)
 

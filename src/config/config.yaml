@@ -87,6 +87,8 @@ split:
   # Word→PDF 引擎：auto 优先 LibreOffice 原生转换（保真），无 LibreOffice 时回退 story
   # 可选：auto / libreoffice / story
   word_engine: auto
+  # Word 拆分时是否去掉页眉和页脚（true 会移除 Word 页眉页脚引用，正文内容不变）
+  strip_headers_footers: true
   # ---- 章节识别参数（一般不需要改） ----
   # 正文字号采样页数
   body_sample_pages: 80
