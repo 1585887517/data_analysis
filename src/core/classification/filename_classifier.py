@@ -14,7 +14,7 @@
 5. 固定拆分列表：二次匹配时，未分类文件的文件名命中 SPLIT_KEYWORDS 归入 NEED_SPLIT「需拆分」；
    两个固定列表都不用目录名匹配，目录名只参与 BRANCHES 中的类别规则。
 
-本模块不依赖 classify_files.py，日志使用名为 classify 的 logger。
+本模块独立运行，日志使用名为 classify 的 logger。
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-# 与 classify_files.py 共用同名 logger
+# 分类流程统一使用同名 logger
 LOG = logging.getLogger("classify")
 
 

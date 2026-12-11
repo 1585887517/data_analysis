@@ -41,17 +41,20 @@
    - 先按目录名匹配：仅当目录名命中一个类别且该目录下只有该文件时，直接归入该类别；目录名只参与分支类别规则。
    - 再按文件名匹配：只命中一个类别归入该类，同时命中多个类别归入「需拆分」，未命中任何类别归入「未分类」。
    - 最后对「未分类」文件做二次匹配，且只匹配文件名：命中固定过滤列表 `FILTER_KEYWORDS`（当前为 sbom）归入「需过滤」，命中固定拆分列表 `SPLIT_KEYWORDS`（当前为 service manual）归入「需拆分」；两个固定列表都不用目录名匹配，过滤列表优先于拆分列表。两个列表均在本文件中集中维护，新增关键字直接加入元组即可。
-2. 通过大模型对未分类的文件内容进行识别分类，主要针对文件内容有如“user manual、Quick start、"等明确命名的文件
-2. 通过拆分遍历未分类文件，对可拆分文件先进行拆分（如service manual先拆分为多个文件），然后让本地模型读取文档内容并重新分类。此时除了上述产品规则外，还会筛选出如SBOM等不需要入库的文件，定位“需过滤”分组
-
-
+2. 通过 `src/core/classification/llm_classify.py` 对未分类文件按内容识别分类（不读取文件名）。实现策略如下：
+   - 按格式抽取全文：PDF 读全部页面文本，Word/Excel/PPT 读 XML 或单元格，纯文本直接解码；扫描版 PDF 用 RapidOCR 补文本（无需系统 tesseract）。
+   - 先在文档开头（前几页对应文本，`llm.keyword_scan_chars`）匹配 `service manual`，命中即归「需拆分」，不渲染图片、不调用模型；其他格式同样适用。
+   - 未命中时才渲染 PDF 页面图片交给多模态模型（`llm.model`）；模型报不支持图片则回退纯文本模型（`llm.fallback_model`），两者都拿不到内容时标记「无法分类」。
+   - 模型按产品规则给出分类，并输出文档总结与分组依据；结果写入 `classification_results.xlsx` 与 `llm_report_*.xlsx`，判定缓存到 `llm_decisions.json`（键为 分支:MD5）。
+   至此完成初次分类，将所有原单文件分类到各自的类别中，并得到需拆分（如service manual这种合并的文档）和不需要处理的文档（需过滤和最终的未分类）
+3. 通过 `src/core/split/split_file.py` 对 service manual 等合并的文档进行拆分，拆分依据是章节。支持 PDF 与 Word 输入，统一输出以章节命名的 PDF
 ## 分类
 本项目能够按产品类别->类别功能进行分类，确保每个文件只被分类一次。相应代码在src/core/classification目录中。
 
 
 ## 拆分
 本项目能够自动将合并为Service Manual的文件拆分成多个文件，每个文件对应一个功能类别。相应代码在src/core/split目录中。
-目前只处理合并为一份Service Manual的pdf
+处理合并为一份 Service Manual 的 PDF 和 Word（`.docx`/`.docm`/`.doc`；旧版 `.doc` 需 `soffice` 或 macOS `textutil` 转换），拆分结果统一为 PDF，文件名格式为 `序号_章节名.pdf`
 
 ## 提取
 本项目能够根据文件格式（pdf、word、excel或更多）和功能分类来提取相应的内容，最终转为markdown格式，方便后续dify的QA入库。

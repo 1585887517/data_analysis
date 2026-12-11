@@ -1,23 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-按章节拆分 PDF。
+PDF 按章节拆分的具体实现。
 
-输入、输出均使用相对路径（相对项目根目录解析），也支持绝对路径。
-
-章节识别按优先级依次尝试：
-1. PDF 书签 / 大纲（最可靠，页码失效时会自动校正）
-2. 正文中的目录页（带引导符“……”和页码）
-3. 正文章节标题的样式（字号 / 粗体）与编号特征
-4. 以上都失败时按固定页数兜底切分
-
-第 3 种方式是主要兜底手段，识别时会排除插图、表格、矢量图内部的文字，
-避免把电路图、截图里的元件标注或大字号标签误判成章节标题。
+本模块由 split_file.split_document 调用，负责 PDF 章节识别、页码定位、
+分册写出与 JSON 报告。Word 文档先由 word_chapter 渲染为带书签的中间 PDF，
+再复用本模块的 split_pdf 完成拆分。
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import re
@@ -31,10 +23,6 @@ from pathlib import Path
 
 import pymupdf
 
-
-# ========================================
-# 路径配置（相对路径）
-# ========================================
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -79,16 +67,23 @@ PROJECT_ROOT = _detect_project_root(SCRIPT_DIR)
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+# 同目录的 Word 支持模块（以包方式导入时也能找到）
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
 from src.config import cfg  # noqa: E402
 
 # 默认输入 / 输出（相对项目根目录；split.input_pdf / split.output_dir）
 INPUT_PDF = cfg("split", "input_pdf", "test.pdf")
-OUTPUT_DIR = cfg("split", "output_dir", "output/split_by_chapter")
+OUTPUT_DIR = cfg("split", "output_dir", "output/split")
 
 # 以书签的第几层作为章节（split.level）
 DEFAULT_LEVEL = int(cfg("split", "level", 1) or 1)
 
 MAX_FILENAME_LEN = int(cfg("split", "max_filename_len", 150) or 150)
+
+# 支持输入的 Word 后缀（PDF 之外的另一种输入格式）
+WORD_SUFFIXES = {".docx", ".docm", ".doc"}
 
 # ========================================
 # 识别参数（split 段，一般不需要改）
@@ -117,6 +112,9 @@ TOC_MIN_LINES = int(cfg("split", "toc_min_lines", 3) or 3)
 
 # 目录条目与正文标题的相似度阈值
 TOC_ENTRY_SCORE = float(cfg("split", "toc_entry_score", 0.62) or 0.62)
+
+# 书签页码与正文标题匹配页允许的最大偏移（超过则信任书签）
+BOOKMARK_ALIGN_DISTANCE = int(cfg("split", "bookmark_align_distance", 2) or 2)
 
 # 无文本内容页面的判定阈值（用于提示扫描版 PDF）
 SCANNED_TEXT_THRESHOLD = int(cfg("split", "scanned_text_threshold", 30) or 30)
@@ -534,13 +532,25 @@ class PdfDocument:
     # ---------- 目录页 ----------
 
     def toc_pages(self) -> list[int]:
-        """识别正文中的目录页（多行“标题……页码”）。"""
+        """识别正文中的目录页（多行“标题……页码”）。
+
+        额外排除两类误判：条目标题全是纯数字（正文步骤页的编号列），
+        以及条目页码全部相同（不可能是目录的页码序列）。
+        """
 
         if self._toc_pages is None:
             pages: list[int] = []
             for index in range(min(self.page_count, TOC_SCAN_PAGES)):
-                if len(toc_row_entries(self, index)) >= TOC_MIN_LINES:
-                    pages.append(index)
+                entries = toc_row_entries(self, index)
+                if len(entries) < TOC_MIN_LINES:
+                    continue
+                titles = [title for _, title, _, _ in entries]
+                page_numbers = [page for _, _, page, _ in entries]
+                if all(re.fullmatch(r"[\d.\-]+", title or "") for title in titles):
+                    continue
+                if len(set(page_numbers)) < 2:
+                    continue
+                pages.append(index)
             self._toc_pages = pages
         return self._toc_pages
 
@@ -656,13 +666,15 @@ def detect_by_bookmarks(pdf: PdfDocument, level: int) -> list[Chapter]:
 
     for title, hint in entries:
         page, score = align_title(pdf, title, hint, exclude)
-        if score >= TOC_ENTRY_SCORE and page is not None:
+        # 原生书签页码通常准确；标题全文匹配可能因正文引用而误判，
+        # 只在匹配页与书签页相邻时才校正（容忍排版造成的 1~2 页偏移）。
+        near = page is not None and abs(page - hint) <= BOOKMARK_ALIGN_DISTANCE
+        if score >= TOC_ENTRY_SCORE and near:
             matched += 1
             chapters.append(
                 Chapter(title=title, start=page, source="bookmark", hint=hint)
             )
         else:
-            # 书签页码本身通常可信，即使标题文字被改过也先采用
             chapters.append(Chapter(title=title, start=hint, source="bookmark"))
 
     if len(entries) >= 3 and matched / len(entries) < 0.5:
@@ -749,6 +761,14 @@ def strip_leaders(text: str) -> str:
     return re.sub(r"[\s.．·…⋯・•‥_\-–—]+$", "", text).strip()
 
 
+def clean_toc_title(text: str) -> str:
+    """去掉目录行中的点线引导符和结尾页码，得到纯标题。"""
+
+    text = re.sub(r"[.…⋯·•‥_]{2,}\s*\d{1,4}\s*$", "", text)
+    text = re.sub(r"[.…⋯·•‥\s]+$", "", text)
+    return text.strip()
+
+
 def detect_by_ocr_toc(pdf: PdfDocument) -> list[Chapter]:
     """OCR 文档专用：按目录页的一级标题顺序，全文定位各自的起始页。
 
@@ -761,12 +781,12 @@ def detect_by_ocr_toc(pdf: PdfDocument) -> list[Chapter]:
         for line in pdf.lines(index):
             if not line.horizontal:
                 continue
-            text = line.text.strip()
-            match = re.match(r"^(\d{1,2})\.\s*\S", text)
-            if not match or re.match(r"^\d{1,2}\.\d", text):
+            text = clean_toc_title(line.text.strip())
+            match = re.match(r"^(\d{1,2})\s*[.、．]\s*\S", text)
+            if not match or re.match(r"^\d{1,2}\s*[.、．]\s*\d", text):
                 continue
-            # 排除把两栏文字粘在一起的识别结果
-            if len(re.findall(r"\d{1,2}\.\s", text)) != 1:
+            # 同一行出现第二个“N. ”多为两栏粘连的识别结果
+            if re.search(r"\s\d{1,2}\s*[.、．]\s*\S", text):
                 continue
             titles.append(text)
 
@@ -1020,19 +1040,40 @@ def align_title(
 
 
 def dedupe_chapters(chapters: list[Chapter]) -> list[Chapter]:
-    """按起始页去重，并合并被同一标题反复出现的页（页眉式标题）。"""
+    """按起始页去重。
 
-    unique: dict[int, Chapter] = {}
+    同一起始页出现多个不同章节标题（Word 原文里两章同页，LibreOffice 忠实
+    排版后书签同页）时合并为一个章节，标题用 “ / ” 连接，避免静默丢章；
+    同标题反复出现（页眉式标题）则跳过。
+    """
+
+    starts: dict[int, list[Chapter]] = {}
     for chapter in chapters:
-        unique.setdefault(chapter.start, chapter)
+        starts.setdefault(chapter.start, []).append(chapter)
 
+    merged_at_page: set[int] = set()
     result: list[Chapter] = []
-    for start in sorted(unique):
-        chapter = unique[start]
-        if result and normalize_title(result[-1].title) == normalize_title(chapter.title):
+    for start in sorted(starts):
+        group = starts[start]
+        titles: list[str] = []
+        for chapter in group:
+            if any(normalize_title(title) == normalize_title(chapter.title) for title in titles):
+                continue
+            titles.append(chapter.title)
+        if len(titles) > 1:
+            merged_at_page.add(start + 1)
+            print(
+                f"[提示] 第 {start + 1} 页含 {len(titles)} 个章节起始，按页拆分合并保存："
+                + " / ".join(titles)
+            )
+        result.append(Chapter(titles[0] if len(titles) == 1 else " / ".join(titles), start))
+
+    deduped: list[Chapter] = []
+    for chapter in result:
+        if deduped and normalize_title(deduped[-1].title) == normalize_title(chapter.title):
             continue
-        result.append(chapter)
-    return result
+        deduped.append(chapter)
+    return deduped
 
 
 def finalize_chapters(chapters: list[Chapter], page_count: int) -> list[Chapter]:
@@ -1213,6 +1254,36 @@ def chapter_metadata(meta: dict | None, title: str) -> dict:
     return cleaned
 
 
+def _repair_attachment_name(name: str) -> str:
+    """pymupdf 读回的附件名是 UTF-8 字节按 latin-1 解码的结果，还原真实名字。"""
+
+    try:
+        return name.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return name
+
+
+def _copy_embedded_files(source: pymupdf.Document, target: pymupdf.Document) -> None:
+    """把源文档的内嵌附件复制到拆分后的小 PDF（insert_pdf 不会带过去）。"""
+
+    try:
+        names = source.embfile_names()
+    except Exception:
+        return
+    for name in names:
+        try:
+            info = source.embfile_info(name)
+            target.embfile_add(
+                _repair_attachment_name(name),
+                source.embfile_get(name),
+                filename=_repair_attachment_name(info.get("filename") or name),
+                ufilename=_repair_attachment_name(info.get("ufilename") or name),
+                desc=info.get("desc") or "",
+            )
+        except Exception:
+            continue
+
+
 def write_chapters(
     pdf: PdfDocument,
     chapters: list[Chapter],
@@ -1236,6 +1307,7 @@ def write_chapters(
         chunk = pymupdf.open()
         try:
             chunk.insert_pdf(pdf.doc, from_page=chapter.start, to_page=chapter.end)
+            _copy_embedded_files(pdf.doc, chunk)
             chunk.set_metadata(chapter_metadata(pdf.doc.metadata, chapter.title))
 
             bookmarks = toc_slice(toc, chapter)
@@ -1288,81 +1360,65 @@ def write_json_report(
     )
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="按章节拆分 PDF（相对路径以项目根目录为基准）",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
-    parser.add_argument(
-        "input",
-        nargs="?",
-        default=INPUT_PDF,
-        help="输入 PDF，相对路径优先按当前目录、其次项目根目录查找",
-    )
-    parser.add_argument(
-        "-o",
-        "--output",
-        default=OUTPUT_DIR,
-        help="输出目录，相对路径以项目根目录为基准",
-    )
-    parser.add_argument(
-        "--level",
-        type=int,
-        default=DEFAULT_LEVEL,
-        help="以书签的第几层作为章节（书签不存在该层时自动取最浅层）",
-    )
-    parser.add_argument(
-        "--pages-per-file",
-        type=int,
-        default=DEFAULT_PAGES_PER_FILE,
-        help="无法识别章节时的兜底切分页数",
-    )
-    parser.add_argument("--password", default=None, help="PDF 打开密码")
-    parser.add_argument(
-        "--require-chapters",
-        action="store_true",
-        help="只按真实章节拆分；识别不到章节时不做任何拆分",
-    )
-    parser.add_argument(
-        "--json",
-        default=None,
-        help="把识别结果写入该 JSON 文件（供批量脚本统计）",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="只打印章节划分结果，不写文件",
-    )
-    return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
+# ========================================
+# 对外接口
+# ========================================
 
-    source = resolve_input(args.input)
-    if not source.is_file():
-        raise SystemExit(f"输入文件不存在：{source}")
 
-    out_dir = resolve_output(args.output)
-    json_path = resolve_output(args.json) if args.json else None
-    pdf = PdfDocument(source, args.password)
+@dataclass
+class SplitResult:
+    """一次拆分的结果，供调用方统计。"""
+
+    source: Path
+    output_dir: Path
+    page_count: int
+    method: str
+    chapters: list[Chapter]
+    written: list[Path]
+    document_format: str = "pdf"
+
+    @property
+    def chapter_count(self) -> int:
+        return len(self.chapters)
+
+    @property
+    def success(self) -> bool:
+        return bool(self.written)
+
+
+def split_pdf(
+    source: Path,
+    out_dir: Path,
+    *,
+    level: int = DEFAULT_LEVEL,
+    pages_per_file: int = DEFAULT_PAGES_PER_FILE,
+    password: str | None = None,
+    require_chapters: bool = False,
+    dry_run: bool = False,
+    json_path: Path | None = None,
+    display_source: Path | None = None,
+) -> SplitResult:
+    """拆分单个 PDF；display_source 用于 Word 场景展示原始文件。"""
+
+    label = display_source or source
+    pdf = PdfDocument(source, password)
 
     print(f"项目根目录：{PROJECT_ROOT}")
-    print(f"输入文件：{source}（共 {pdf.page_count} 页）")
+    print(f"输入文件：{label}（共 {pdf.page_count} 页）")
     print(f"输出目录：{out_dir}")
 
     chapters, method = detect_chapters(
-        pdf, args.level, args.pages_per_file, fallback=not args.require_chapters
+        pdf, level, pages_per_file, fallback=not require_chapters
     )
     chapters = finalize_chapters(chapters, pdf.page_count) if chapters else []
 
     if not chapters:
         print("[结果] 未识别到章节，未做拆分")
         if json_path:
-            write_json_report(
-                json_path, source, pdf.page_count, "none", [], []
-            )
-        return
+            write_json_report(json_path, label, pdf.page_count, "none", [], [])
+        return SplitResult(label, out_dir, pdf.page_count, "none", [], [], "pdf")
 
     # 仅在没有书签、依赖文本识别时才提示扫描页，避免无谓的全文档解析
     if method != "bookmark":
@@ -1375,21 +1431,14 @@ def main() -> None:
     print(f"识别方式：{method}")
     print_chapters(chapters)
 
-    if args.dry_run:
+    written: list[Path] = []
+    if dry_run:
         print("[dry-run] 未写出文件")
-        if json_path:
-            write_json_report(
-                json_path, source, pdf.page_count, method, chapters, []
-            )
-        return
+    else:
+        written = write_chapters(pdf, chapters, out_dir)
+        print(f"完成：共写出 {len(written)} 个 PDF")
 
-    written = write_chapters(pdf, chapters, out_dir)
-    print(f"完成：共写出 {len(written)} 个 PDF")
     if json_path:
-        write_json_report(
-            json_path, source, pdf.page_count, method, chapters, written
-        )
+        write_json_report(json_path, label, pdf.page_count, method, chapters, written)
 
-
-if __name__ == "__main__":
-    main()
+    return SplitResult(label, out_dir, pdf.page_count, method, chapters, written, "pdf")

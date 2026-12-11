@@ -18,8 +18,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parents[2]  # 含 pyproject.toml 的项目根目录
-for path in (SCRIPT_DIR, PROJECT_ROOT):
+# 本文件从 src/core/classification 移到 src/test 后，向上两级才是项目根目录
+PROJECT_ROOT = next(
+    (path for path in (SCRIPT_DIR, *SCRIPT_DIR.parents) if (path / "pyproject.toml").is_file()),
+    SCRIPT_DIR.parents[1],
+)
+# filename_classifier / llm_classify 仍留在 src/core/classification，需显式加入搜索路径
+CLASSIFICATION_DIR = PROJECT_ROOT / "src" / "core" / "classification"
+for path in (SCRIPT_DIR, PROJECT_ROOT, CLASSIFICATION_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 

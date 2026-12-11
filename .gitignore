@@ -11,3 +11,8 @@ wheels/
 pdfs/
 2026-11-23/
 output/
+
+.python-version
+pyproject.toml
+uv.lock
+.DS_Store

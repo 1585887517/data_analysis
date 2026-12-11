@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-校验按章节拆分后的 PDF 是否与原 PDF 完整对应。
+校验按章节拆分后的 PDF 是否与原文档完整对应，原文档支持 PDF 与 Word。
 
 做法：
-1. 按文件名前缀的序号排序拆分文件，按页数累加得到每个文件对应的原 PDF 页码区间；
-2. 逐页比对页面尺寸、文本层，以及渲染后的像素（可覆盖插图、表格、矢量图）；
-3. 汇总覆盖页数，报告未覆盖的页、错位的页、内容不一致的页。
+1. 原文档为 Word 时先用 word_chapter 渲染成带章节书签的中间 PDF，再按 PDF 比对；
+2. 按文件名前缀的序号排序拆分文件，按页数累加得到每个文件对应的原文档页码区间；
+3. 逐页比对页面尺寸、文本层，以及渲染后的像素（可覆盖插图、表格、矢量图）；
+4. 汇总覆盖页数，报告未覆盖的页、错位的页、内容不一致的页。
 
-相对路径以项目根目录为基准，与 split_by_chapter.py 保持一致。
+既可作为命令行工具使用，也可通过 compare_document() 供流水线直接调用。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import hashlib
 import json
 import re
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,7 +28,7 @@ import pymupdf
 # 允许以脚本方式直接运行（python src/core/split/compare_split.py）
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from split_by_chapter import (  # noqa: E402
+from split_file import (  # noqa: E402
     INPUT_PDF,
     OUTPUT_DIR,
     PROJECT_ROOT,
@@ -45,6 +47,9 @@ DEFAULT_DPI = int(cfg("compare", "dpi", 100) or 100)
 
 # 每个文件最多展示多少条不一致明细（compare.max_detail_per_file）
 MAX_DETAIL_PER_FILE = int(cfg("compare", "max_detail_per_file", 5) or 5)
+
+# 原文档为这些后缀时，先渲染为 PDF 再比对
+WORD_SUFFIXES = {".docx", ".docm", ".doc"}
 
 
 @dataclass
@@ -73,6 +78,7 @@ class FileCheck:
     path: Path
     start: int
     page_checks: list[PageCheck] = field(default_factory=list)
+    source_pages: list[int] | None = None
 
     @property
     def page_count(self) -> int:
@@ -80,6 +86,8 @@ class FileCheck:
 
     @property
     def end(self) -> int:
+        if self.source_pages:
+            return self.source_pages[-1]
         return self.start + self.page_count - 1
 
     @property
@@ -140,13 +148,21 @@ def check_file(
     start: int,
     dpi: int,
     text_only: bool,
+    source_pages: list[int] | None = None,
 ) -> FileCheck:
     """逐页比对单个拆分文件与原 PDF 的对应区间。"""
 
-    result = FileCheck(path=path, start=start)
+    result = FileCheck(path=path, start=start, source_pages=source_pages)
+    if source_pages:
+        result.start = source_pages[0]
 
     for offset in range(chunk.page_count):
-        source_index = start + offset
+        if source_pages is not None:
+            if offset >= len(source_pages):
+                break
+            source_index = source_pages[offset]
+        else:
+            source_index = start + offset
         if source_index >= original.page_count:
             result.page_checks.append(
                 PageCheck(
@@ -257,6 +273,7 @@ def build_summary(
     dpi: int,
     text_only: bool,
     passed: bool,
+    skipped_pages: set[int] | None = None,
 ) -> dict:
     """汇总为可序列化的比对结果，供 Excel 报告等下游使用。"""
 
@@ -265,6 +282,7 @@ def build_summary(
         files.append(
             {
                 "name": check.path.name,
+                "path": str(check.path),
                 "start_page": check.start + 1,
                 "end_page": check.end + 1 if check.page_count else None,
                 "page_count": check.page_count,
@@ -284,7 +302,8 @@ def build_summary(
             }
         )
 
-    covered = sum(check.page_count for check in checks)
+    skipped = skipped_pages or set()
+    covered = len(_covered_pages(checks) & set(range(original_pages)))
     raw_suspected = sorted(
         {
             page.source_page + 1
@@ -308,8 +327,11 @@ def build_summary(
         "text_only": text_only,
         "passed": passed,
         "covered_pages": covered,
-        "missing_pages": max(original_pages - covered, 0),
-        "extra_pages": max(covered - original_pages, 0),
+        "missing_pages": max(
+            original_pages - covered - len(skipped & set(range(original_pages))), 0
+        ),
+        "extra_pages": max(covered + len(skipped & set(range(original_pages))) - original_pages, 0),
+        "skipped_pages": sorted(page + 1 for page in sorted(skipped)),
         "suspected_missing_pages": suspected,
         "files": files,
     }
@@ -323,6 +345,20 @@ def write_summary(path: Path, summary: dict) -> None:
     )
 
 
+def _covered_pages(checks: list[FileCheck]) -> set[int]:
+    """返回所有已保存小文档覆盖的原文档页索引（0 起始）。"""
+
+    covered: set[int] = set()
+    for check in checks:
+        if check.source_pages is not None:
+            covered.update(check.source_pages)
+        else:
+            covered.update(
+                check.start + offset for offset in range(check.page_count)
+            )
+    return covered
+
+
 def print_report(
     original_path: Path,
     original_pages: int,
@@ -330,10 +366,12 @@ def print_report(
     checks: list[FileCheck],
     dpi: int,
     text_only: bool,
+    skipped_pages: set[int] | None = None,
 ) -> bool:
     """打印比对结果，返回是否全部通过。"""
 
-    covered = sum(check.page_count for check in checks)
+    skipped = skipped_pages or set()
+    covered = len(_covered_pages(checks) & set(range(original_pages)))
     name_width = max(
         [len(check.path.name) for check in checks] + [len("文件名"), 12]
     )
@@ -389,7 +427,12 @@ def print_report(
 
     print("-" * len(header))
 
-    missing = original_pages - covered
+    if skipped:
+        preview = ", ".join(f"P{page + 1}" for page in sorted(skipped)[:20])
+        more = " 等" if len(skipped) > 20 else ""
+        print(f"跳过页：封面/目录等未保存 {len(skipped)} 页：{preview}{more}")
+
+    missing = original_pages - covered - len(skipped & set(range(original_pages)))
     if missing > 0:
         all_ok = False
         print(f"缺失页：拆分文件合计比原 PDF 少 {missing} 页（存在未覆盖内容）")
@@ -418,7 +461,10 @@ def print_report(
         print(f"疑似缺失页：{preview}{more}（其后页面整体错位，由该处缺失引起）")
 
     if all_ok:
-        print(f"结论：通过，{original_pages} 页全部覆盖且内容与原 PDF 一致")
+        print(
+            f"结论：通过，{original_pages} 页中 {covered} 页已保存且内容与原文档一致"
+            + (f"，{len(skipped)} 页按计划跳过" if skipped else "")
+        )
     else:
         print("结论：未通过，请检查上面标记的文件或页面")
     return all_ok
@@ -433,7 +479,7 @@ def parse_args() -> argparse.Namespace:
         "original",
         nargs="?",
         default=INPUT_PDF,
-        help="原 PDF，相对路径优先按当前目录、其次项目根目录查找",
+        help="原文档 PDF / Word（.docx/.docm/.doc），相对路径优先按当前目录、其次项目根目录查找",
     )
     parser.add_argument(
         "-d",
@@ -458,91 +504,165 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="把结构化比对结果写入指定 JSON 文件（相对路径以项目根目录为基准）",
     )
+    parser.add_argument(
+        "--word-engine",
+        default="auto",
+        choices=("auto", "libreoffice", "story"),
+        help="Word→PDF 引擎，需与拆分时保持一致",
+    )
     return parser.parse_args()
+
+
+def prepare_original(path: Path, work_dir: Path, word_engine: str = "auto") -> Path:
+    """原文档为 Word 时按指定引擎转为中间 PDF，PDF 直接返回原路径。"""
+
+    if path.suffix.lower() not in WORD_SUFFIXES:
+        return path
+
+    from word_chapter import render_word_to_pdf
+
+    target = work_dir / f"{path.stem}.pdf"
+    print(f"[信息] 原文档为 Word，先转换为 PDF 用于比对：{path}")
+    render_word_to_pdf(path, target, engine=word_engine)
+    return target
+
+
+def compare_document(
+    original_path: str | Path,
+    directory: str | Path,
+    *,
+    dpi: int = DEFAULT_DPI,
+    text_only: bool = False,
+    password: str | None = None,
+    json_path: str | Path | None = None,
+    page_ranges: list[tuple[int, int]] | None = None,
+    word_engine: str = "auto",
+) -> dict:
+    """比对拆分结果与原文档，返回结构化结果；原文档支持 PDF 与 Word。
+
+    page_ranges 为各小 PDF 对应的原文档页范围（0 起始、end 含），用于跳过
+    封面/目录等未保存页；不传时按文件顺序连续比对。
+    """
+
+    original = Path(original_path)
+    target_dir = Path(directory)
+    if not original.is_file():
+        raise SystemExit(f"原文档不存在：{original}")
+    if not target_dir.is_dir():
+        raise SystemExit(f"拆分目录不存在：{target_dir}")
+
+    split_files = sorted(
+        (
+            path
+            for path in target_dir.iterdir()
+            if path.is_file() and path.suffix.lower() == ".pdf"
+        ),
+        key=natural_key,
+    )
+    if not split_files:
+        raise SystemExit(f"拆分目录中没有 PDF：{target_dir}")
+
+    with tempfile.TemporaryDirectory(prefix="compare_word_") as tmp:
+        pdf_path = prepare_original(original, Path(tmp), word_engine=word_engine)
+        try:
+            source = pymupdf.open(pdf_path)
+        except Exception as exc:
+            raise SystemExit(f"无法打开原文档：{original}（{exc}）") from exc
+
+        try:
+            if source.needs_pass and not source.authenticate(password or ""):
+                raise SystemExit("原文档已加密，请通过 --password 提供打开密码")
+
+            checks: list[FileCheck] = []
+            cursor = 0
+            ranges = page_ranges or []
+            for position, path in enumerate(split_files):
+                source_pages = None
+                if position < len(ranges):
+                    start, end = ranges[position]
+                    source_pages = list(range(start, end + 1))
+                try:
+                    chunk = pymupdf.open(path)
+                except Exception as exc:
+                    first = source_pages[0] if source_pages else cursor
+                    broken = FileCheck(
+                        path=path, start=first, source_pages=source_pages
+                    )
+                    broken.page_checks.append(
+                        PageCheck(1, first, False, False, None, note=f"无法打开：{exc}")
+                    )
+                    checks.append(broken)
+                    if source_pages:
+                        cursor = source_pages[-1] + 1
+                    continue
+
+                try:
+                    page_count = chunk.page_count
+                    checks.append(
+                        check_file(
+                            source, chunk, path, cursor, dpi, text_only, source_pages
+                        )
+                    )
+                finally:
+                    chunk.close()
+                if source_pages:
+                    cursor = source_pages[-1] + 1
+                else:
+                    cursor += page_count
+
+            if ranges:
+                covered = {
+                    page for start, end in ranges for page in range(start, end + 1)
+                }
+                skipped_pages = set(range(source.page_count)) - covered
+            else:
+                skipped_pages = set()
+
+            passed = print_report(
+                original,
+                source.page_count,
+                target_dir,
+                checks,
+                dpi,
+                text_only,
+                skipped_pages,
+            )
+            summary = build_summary(
+                original,
+                source.page_count,
+                target_dir,
+                checks,
+                dpi,
+                text_only,
+                passed,
+                skipped_pages,
+            )
+            if json_path:
+                report = Path(json_path).expanduser()
+                if not report.is_absolute():
+                    report = PROJECT_ROOT / report
+                write_summary(report, summary)
+                print(f"结构化结果已保存：{display_path(report)}")
+            return summary
+        finally:
+            source.close()
 
 
 def main() -> None:
     args = parse_args()
 
     original_path = resolve_input(args.original)
-    if not original_path.is_file():
-        raise SystemExit(f"原 PDF 不存在：{original_path}")
-
     directory = resolve_output(args.directory)
-    if not directory.is_dir():
-        raise SystemExit(f"拆分目录不存在：{directory}")
-
-    split_files = sorted(
-        (
-            path
-            for path in directory.iterdir()
-            if path.is_file() and path.suffix.lower() == ".pdf"
-        ),
-        key=natural_key,
-    )
-    if not split_files:
-        raise SystemExit(f"拆分目录中没有 PDF：{directory}")
-
-    try:
-        original = pymupdf.open(original_path)
-    except Exception as exc:
-        raise SystemExit(f"无法打开原 PDF：{original_path}（{exc}）") from exc
-
-    if original.needs_pass and not original.authenticate(args.password or ""):
-        raise SystemExit("原 PDF 已加密，请通过 --password 提供打开密码")
-
-    checks: list[FileCheck] = []
-    cursor = 0
-    for path in split_files:
-        try:
-            chunk = pymupdf.open(path)
-        except Exception as exc:
-            broken = FileCheck(path=path, start=cursor)
-            broken.page_checks.append(
-                PageCheck(1, cursor, False, False, None, note=f"无法打开：{exc}")
-            )
-            checks.append(broken)
-            continue
-
-        try:
-            page_count = chunk.page_count
-            checks.append(
-                check_file(original, chunk, path, cursor, args.dpi, args.text_only)
-            )
-        finally:
-            chunk.close()
-        cursor += page_count
-
-    passed = print_report(
+    summary = compare_document(
         original_path,
-        original.page_count,
         directory,
-        checks,
-        args.dpi,
-        args.text_only,
+        dpi=args.dpi,
+        text_only=args.text_only,
+        password=args.password,
+        json_path=args.json,
+        word_engine=args.word_engine,
     )
-
-    if args.json:
-        json_path = Path(args.json).expanduser()
-        if not json_path.is_absolute():
-            json_path = PROJECT_ROOT / json_path
-        write_summary(
-            json_path,
-            build_summary(
-                original_path,
-                original.page_count,
-                directory,
-                checks,
-                args.dpi,
-                args.text_only,
-                passed,
-            ),
-        )
-        print(f"结构化结果已保存：{display_path(json_path)}")
-
-    original.close()
-
-    sys.exit(0 if passed else 1)
+    sys.exit(0 if summary["passed"] else 1)
 
 
 if __name__ == "__main__":

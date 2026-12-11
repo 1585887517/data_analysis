@@ -21,10 +21,10 @@ llm:
   # fallback_model: qwen3.8:latest
 
   # remote llm
-  # base_url: http://172.20.30.47:8899/v1
-  # api_key: sk-bNZhnhFm8ZG04y5_ZPV63QacH5bKKavCRqsRK_P0yM8o8iu-fExoVrhvfuI
-  # model: Qwen3.8-27B-FP8
-  # fallback_model: Qwen3.8-27B-FP8
+  base_url: http://172.20.30.47:8899/v1
+  api_key: sk-bNZhnhFm8ZG04y5_ZPV63QacH5bKKavCRqsRK_P0yM8o8iu-fExoVrhvfuI
+  model: Qwen3.8-27B-FP8
+  fallback_model: Qwen3.8-27B-FP8
 
   vision: true
   # 页面图片最长边像素（vision 为 true 时生效）
@@ -56,7 +56,7 @@ common:
   jobs: 16
 
 # ============================================================
-# 文件分类（core/classification/classify_files.py / llm_classify.py）
+# 文件分类（core/classification/filename_classifier.py / llm_classify.py）
 # ============================================================
 classify:
   # 待分类目录（相对项目根目录，其下应有 TV/PD/MNT 一级目录）
@@ -71,19 +71,22 @@ classify:
   llm_failures_file: llm_failures.json
 
 # ============================================================
-# PDF 章节拆分（core/split/split_by_chapter.py）
+# PDF/Word 章节拆分（core/split/split_file.py / pdf_chapter.py / word_chapter.py）
 # ============================================================
 split:
   # 默认输入 PDF（相对路径优先按当前目录、其次项目根目录查找）
   input_pdf: test.pdf
   # 拆分结果输出目录
-  output_dir: output/split_by_chapter
+  output_dir: output/split
   # 以书签的第几层作为章节（书签不存在该层时自动取最浅层）
   level: 1
   # 无法识别章节时的兜底切分页数
   pages_per_file: 20
   # 章节标题转文件名的最大长度
   max_filename_len: 150
+  # Word→PDF 引擎：auto 优先 LibreOffice 原生转换（保真），无 LibreOffice 时回退 story
+  # 可选：auto / libreoffice / story
+  word_engine: auto
   # ---- 章节识别参数（一般不需要改） ----
   # 正文字号采样页数
   body_sample_pages: 80
@@ -101,6 +104,8 @@ split:
   toc_min_lines: 3
   # 目录条目与正文标题的相似度阈值
   toc_entry_score: 0.62
+  # 书签页码与正文标题匹配页允许的最大偏移（原生书签通常准确，超过则信任书签）
+  bookmark_align_distance: 2
   # 无文本内容页面的判定阈值（字符数，用于提示扫描版 PDF）
   scanned_text_threshold: 30
 
@@ -112,39 +117,6 @@ compare:
   dpi: 100
   # 每个文件最多展示多少条不一致明细
   max_detail_per_file: 5
-
-# ============================================================
-# 批量流水线（core/split/batch_split.py）
-# ============================================================
-batch_split:
-  # 待处理 PDF 所在目录（会递归查找）
-  input: "2026-11-23"
-  # 去重后 PDF 的存放目录
-  pdf_dir: pdfs
-  # 拆分结果与报告的根目录
-  output_dir: output
-  # 压缩包解压目录名（位于输出目录下）
-  extract_dir_name: _extracted
-  # 嵌套压缩包最多展开的层数
-  max_archive_depth: 3
-  # 文本指纹去重时，文档至少需要的字符数（避免扫描件误判为重复）
-  min_text_chars: 500
-
-# ============================================================
-# 按去重统计批量拆分（core/split/batch_split_stats.py）
-# ============================================================
-batch_split_stats:
-  # 去重统计结果所在目录（取其中最新的一个 xlsx）
-  stats_dir: output/dedup_file_stats
-  # 去重后 PDF 的存放目录
-  pdf_dir: pdfs
-  # pdfs 下按有无章节划分的两个子目录名
-  has_chapter_dir: 有章节
-  no_chapter_dir: 无章节
-  # 章节拆分结果目录（统计 Excel 也写在该目录下）
-  split_dir: output/split
-  # 以书签第几层作为章节
-  level: 1
 
 # ============================================================
 # 去重统计（utils/dedup_file_stats.py）
@@ -161,22 +133,6 @@ dedup:
 extract_archives:
   # 待解压目录（相对项目根目录）
   target: "2026-11-23"
-
-# ============================================================
-# 数据流水线（pipeline.py：分类 → 拆分 → 再分类 → 提取）
-# ============================================================
-pipeline:
-  # 输入目录（缺省回退 classify.input）
-  input: "2026-11-23"
-  # 流水线输出根目录（分类/拆分/提取结果都写在其下）
-  output_dir: output/pipeline
-  # 阶段 1 分类时是否启用大模型兜底
-  llm: true
-  # 各阶段开关（false 的阶段直接跳过；命令行 --skip 可临时跳过）
-  stage_classify: true
-  stage_split: true
-  stage_reclassify: true
-  stage_extract: true
 
 # ============================================================
 # OCR（core/split/ocr.py，macOS Vision，供章节识别使用）
