@@ -222,17 +222,26 @@ def read_need_split(excel_path: Path) -> list[tuple[str, int, Path]]:
         source_col = headers.get("原文件")
         if not category_col or not source_col:
             continue
+        stage_col = headers.get("阶段")
 
-        # 分类结果列同值单元格被合并：只有左上角有值，需扩展到整个区域
-        merged_category: dict[int, object] = {}
+        # 分类结果/阶段列同值单元格被合并：只有左上角有值，需扩展到整个区域
+        merged_values: dict[tuple[int, int], object] = {}
         for area in sheet.merged_cells.ranges:
-            if area.min_col <= category_col <= area.max_col:
-                value = sheet.cell(area.min_row, category_col).value
-                for row in range(area.min_row, area.max_row + 1):
-                    merged_category[row] = value
+            value = sheet.cell(area.min_row, area.min_col).value
+            for row_idx in range(area.min_row, area.max_row + 1):
+                for col_idx in range(area.min_col, area.max_col + 1):
+                    merged_values[(row_idx, col_idx)] = value
+
+        def value_at(row_idx: int, col_idx: int) -> object:
+            value = sheet.cell(row_idx, col_idx).value
+            return value if value is not None else merged_values.get((row_idx, col_idx))
 
         for row in range(2, sheet.max_row + 1):
-            category = merged_category.get(row, sheet.cell(row, category_col).value)
+            if stage_col:
+                stage = str(value_at(row, stage_col) or "").strip()
+                if stage and stage != "初次分类":
+                    continue
+            category = value_at(row, category_col)
             if str(category).strip() != NEED_SPLIT:
                 continue
             source = _source_path(sheet.cell(row, source_col), excel_path)
